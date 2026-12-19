@@ -1,0 +1,93 @@
+/* Sensirion SHT4x single-shot reader using the ESP-IDF 5 I2C master API. */
+
+#include "sht4x.h"
+
+/* The Sticky's onboard SHT40, on the sensor I2C bus. */
+#define BOARD_SHT4X_I2C_PORT       0
+#define BOARD_SHT4X_I2C_SDA        1
+#define BOARD_SHT4X_I2C_SCL        0
+#define BOARD_SHT4X_I2C_HZ         100000
+#define BOARD_SHT4X_I2C_ADDR       0x44
+
+#include <stddef.h>
+#include <stdint.h>
+
+#include "driver/i2c_master.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "i2c_bus.h"
+
+#define SHT4X_CMD_MEASURE_HIGH_PRECISION  0xFD
+#define SHT4X_RESPONSE_BYTES              6
+#define SHT4X_TIMEOUT_MS                  50
+#define SHT4X_MEASUREMENT_DELAY_MS        10
+
+static i2c_master_bus_handle_t s_bus = NULL;
+static i2c_master_dev_handle_t s_sensor = NULL;
+
+static uint8_t sht4x_crc8(const uint8_t *data, size_t len)
+{
+    uint8_t crc = 0xFF;
+    for (size_t i = 0; i < len; i++) {
+        crc ^= data[i];
+        for (int bit = 0; bit < 8; bit++) {
+            crc = (uint8_t)((crc & 0x80u) ? (crc << 1) ^ 0x31u : crc << 1);
+        }
+    }
+    return crc;
+}
+
+static esp_err_t sht4x_init(void)
+{
+    if (s_sensor != NULL) return ESP_OK;
+
+    /* Get-or-create: this bus is shared with the fuel gauge and other parts,
+     * and whichever driver runs first must be the one that creates it. */
+    esp_err_t err = i2c_bus_get(BOARD_SHT4X_I2C_PORT, BOARD_SHT4X_I2C_SDA,
+                                BOARD_SHT4X_I2C_SCL, &s_bus);
+    if (err != ESP_OK) return err;
+
+    i2c_device_config_t device_cfg = {
+        .dev_addr_length = I2C_ADDR_BIT_LEN_7,
+        .device_address = BOARD_SHT4X_I2C_ADDR,
+        .scl_speed_hz = BOARD_SHT4X_I2C_HZ,
+    };
+    err = i2c_master_bus_add_device(s_bus, &device_cfg, &s_sensor);
+    /* The helper owns the bus lifetime, so a failed add_device leaves it up for
+     * the other drivers on it rather than tearing it down under them. */
+    if (err != ESP_OK) s_bus = NULL;
+    return err;
+}
+
+esp_err_t sht4x_read(sht4x_sample_t *out)
+{
+    if (out == NULL) return ESP_ERR_INVALID_ARG;
+
+    esp_err_t err = sht4x_init();
+    if (err != ESP_OK) return err;
+
+    const uint8_t command = SHT4X_CMD_MEASURE_HIGH_PRECISION;
+    err = i2c_master_transmit(s_sensor, &command, 1, SHT4X_TIMEOUT_MS);
+    if (err != ESP_OK) return err;
+
+    vTaskDelay(pdMS_TO_TICKS(SHT4X_MEASUREMENT_DELAY_MS));
+
+    uint8_t response[SHT4X_RESPONSE_BYTES];
+    err = i2c_master_receive(s_sensor, response, sizeof response, SHT4X_TIMEOUT_MS);
+    if (err != ESP_OK) return err;
+    if (sht4x_crc8(response, 2) != response[2] ||
+        sht4x_crc8(response + 3, 2) != response[5]) {
+        return ESP_ERR_INVALID_CRC;
+    }
+
+    const uint16_t raw_temperature = (uint16_t)((uint16_t)response[0] << 8) | response[1];
+    const uint16_t raw_humidity = (uint16_t)((uint16_t)response[3] << 8) | response[4];
+    const float temperature_c = -45.0f + 175.0f * raw_temperature / 65535.0f;
+    float humidity_pct = -6.0f + 125.0f * raw_humidity / 65535.0f;
+    if (humidity_pct < 0.0f) humidity_pct = 0.0f;
+    if (humidity_pct > 100.0f) humidity_pct = 100.0f;
+
+    out->temperature_c = temperature_c;
+    out->humidity_pct = humidity_pct;
+    return ESP_OK;
+}
